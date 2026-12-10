@@ -1,0 +1,56 @@
+#!/bin/sh /etc/rc.common
+
+START=11
+STOP=99
+
+SPLASH_IMG="/etc/splash.raw"
+FB_DEV="/dev/fb0"
+TTY_DEV="/dev/tty1"
+VTCON="/sys/class/vtconsole/vtcon1/bind"
+
+restore_console() {
+    stty -F "$TTY_DEV" sane 2>/dev/null
+    [ -w "$VTCON" ] && echo 1 > "$VTCON"
+    printf "\033[?25h\033[2J\033[H" > "$TTY_DEV"
+    dmesg -n 7
+}
+
+start() {
+    [ -f "$SPLASH_IMG" ] || return 0
+
+    (
+        # 1. Wait up to 10s for /dev/fb0 to reach 1920x1080 after DRM/KMS mode-set
+        i=0
+        while [ $i -lt 100 ]; do
+            if [ -c "$FB_DEV" ] && [ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "1920,1080" ]; then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
+
+        [ -c "$FB_DEV" ] || exit 0
+
+        # 2. Unbind framebuffer console so kernel/getty text cannot overwrite /dev/fb0
+        [ -w "$VTCON" ] && echo 0 > "$VTCON"
+
+        # 3. Draw the splash image
+        cat "$SPLASH_IMG" > "$FB_DEV"
+
+        # 4. Wait for any keypress on tty1 (with 60s timeout fallback)
+        stty -F "$TTY_DEV" raw -echo min 0 time 10 2>/dev/null
+        elapsed=0
+        while [ $elapsed -lt 60 ]; do
+            key=$(dd if="$TTY_DEV" bs=1 count=1 2>/dev/null)
+            [ -n "$key" ] && break
+            elapsed=$((elapsed + 1))
+        done
+
+        # 5. Restore console and login prompt
+        restore_console
+    ) &
+}
+
+stop() {
+    restore_console
+}
