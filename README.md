@@ -1,53 +1,59 @@
 # OpenWrt Boot Splash
 
-`bootsplash` is a small OpenWrt package that draws a simple boot splash directly
-to the Linux framebuffer. It displays an optional static background and an
-orange progress bar, then clears the display when it exits. Pressing a key on
-`tty1` skips the progress animation.
+`bootsplash` is a small OpenWrt package that displays a raw image and a timed
+progress bar on the Linux framebuffer during startup. It is implemented in
+Python and managed as a `procd` service.
 
-The package uses OpenWrt's `procd` service framework and declares a dependency
-on `btrfs-progs`.
+## Build and install
 
-## Build
-
-Place this package directory in an OpenWrt build tree (commonly under
+Place this package directory in an OpenWrt build tree (for example,
 `package/utils/bootsplash`), select **Utilities → bootsplash** in `make
-menuconfig`, and build the package:
+menuconfig`, and build it:
 
 ```sh
 make menuconfig
 make package/bootsplash/compile V=s
 ```
 
-The resulting IPK can be installed on a compatible target with `opkg install`.
+Install the resulting IPK on the target with `opkg install`. The package
+depends on `python3-light`.
+
+## Configure the splash image
+
+The service starts only when `/etc/splash.raw` exists. Supply that file on the
+target; the package does not include or install a background image. It must be
+a raw framebuffer image matching the target's resolution, pixel format, and
+row layout. The progress bar is written as four-byte BGRA pixels, so a
+compatible 32-bit framebuffer is required.
+
+The package installs `/usr/bin/bootsplash.py` and the init script
+`/etc/init.d/bootsplash`. The source tree also contains an empty
+`files/bootsplash.config`, but the package does not install it. There are no
+runtime configuration options; the image path, target size, bar dimensions,
+and animation duration are constants in the Python script.
 
 ## Runtime behavior
 
-At startup, the service waits briefly for `/dev/fb0`, reads framebuffer size
-and pixel stride from `/sys/class/graphics/fb0`, and hides the cursor on
-`/dev/tty1`. If `/etc/splash.raw` exists, it copies that image to the
-framebuffer, then draws a progress bar about 82% down the screen. The animation
-runs for 60 seconds by default and checks for a keypress every 0.2 seconds.
+At startup, the service checks for `/etc/splash.raw` and skips the splash if an
+Xorg lock/socket is detected. It waits up to ten seconds for `/dev/fb0` and
+`/sys/class/graphics/fb0/virtual_size`, preferring a `1920,1080` framebuffer.
+It switches to `tty2`, hides its cursor, temporarily sets USB devices to stay
+awake, copies the image to the framebuffer, and draws a centered 800-by-10
+pixel progress bar at vertical position 980. The bar fills over 60 seconds.
+Pressing any key detected through `/dev/input/event*` ends the animation.
 
-The service optionally reads a raw framebuffer image from `/etc/splash.raw`,
-but this repository does not include or install one. To use a background,
-provide a raw image at that path on the target. It must match the target's
-resolution, pixel format, and row layout. The current implementation writes
-four-byte BGRA pixels for the progress bar, so it expects a compatible
-32-bit framebuffer.
-
-The package installs its service script as `/etc/init.d/bootsplash` and its default
-configuration at `/etc/config/bootsplash`. The configuration currently only
-contains an empty `main` section; runtime settings are constants in the script.
+On exit, the service clears the framebuffer, restores USB power settings, and
+switches back to `tty1` unless Xorg has started. Errors caught during drawing
+or input handling are written to `/tmp/bootsplash.err`.
 
 ## Requirements and limitations
 
-- An OpenWrt target with a Linux framebuffer exposed as `/dev/fb0`.
-- A usable `/dev/tty1` for cursor control and keypress detection.
-- A 32-bit framebuffer for the progress bar's hard-coded BGRA pixels.
-- An optional raw framebuffer background at `/etc/splash.raw`, supplied by
-  the user.
+- An OpenWrt target with `/dev/fb0` and framebuffer sysfs information.
+- A compatible 32-bit framebuffer; the progress bar uses fixed BGRA pixels.
+- `/dev/tty1`, `/dev/tty2`, and input event devices for VT and key handling.
+- A correctly formatted raw background image installed at `/etc/splash.raw`.
+- The fixed bar position and 1920x1080 preferred size may need adjustment for
+  other display resolutions.
 
-The splash is a basic framebuffer animation, not a Plymouth theme. Display
-initialization and framebuffer compatibility depend on the target device and
-its kernel drivers.
+This is a basic framebuffer animation, not a Plymouth theme. Display behavior
+depends on the target's framebuffer driver and boot configuration.
