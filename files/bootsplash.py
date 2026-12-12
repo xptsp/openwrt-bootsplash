@@ -5,15 +5,19 @@ import os
 import select
 import signal
 import struct
-import sys
-import termios
 import time
-import tty
 
 SPLASH_IMG = "/etc/splash.raw"
 FB_DEV = "/dev/fb0"
 FB_SYS = "/sys/class/graphics/fb0"
 TTY_DEV = "/dev/tty1"
+
+X11_LOCKS = (
+    "/tmp/.X0-lock",
+    "/tmp/.X11-unix/X0",
+    "/chroot/tmp/.X0-lock",
+    "/chroot/tmp/.X11-unix/X0",
+)
 
 TARGET_SIZE = "1920,1080"
 TIMEOUT_SEC = 60.0
@@ -26,21 +30,24 @@ BAR_Y = 980
 BG_COLOR = b"\x33\x33\x33\xff"     # Dark gray track (#333333)
 FG_COLOR = b"\x00\x99\xff\xff"     # Bright orange/amber fill (#FF9900)
 
-KDSETMODE = 0x4B3A
-KD_TEXT = 0x00
-KD_GRAPHICS = 0x01
+# Linux VT ioctls (non-locking virtual terminal switch)
+VT_ACTIVATE = 0x5606
+VT_WAITACTIVE = 0x5607
+SPLASH_VT = 2
+DEFAULT_VT = 1
 
 INPUT_EVENT_FMT = "llHHi"
 INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
 EV_KEY = 0x01
-EVIOCGRAB = 0x40044590
 
-tty_fd = None
-orig_termios = None
 input_fds = []
 fb_fd = None
 fb_total_bytes = 0
 usb_power_saved = {}
+
+
+def xorg_is_active():
+    return any(os.path.exists(p) for p in X11_LOCKS)
 
 
 def read_sys_int(name, default):
@@ -49,6 +56,25 @@ def read_sys_int(name, default):
             return int(f.read().strip())
     except Exception:
         return default
+
+
+def switch_vt(vt_num, hide_cursor=False):
+    try:
+        t_fd = os.open(TTY_DEV, os.O_RDWR | os.O_NOCTTY)
+        fcntl.ioctl(t_fd, VT_ACTIVATE, vt_num)
+        fcntl.ioctl(t_fd, VT_WAITACTIVE, vt_num)
+        os.close(t_fd)
+
+        vt_path = f"/dev/tty{vt_num}"
+        if os.path.exists(vt_path):
+            v_fd = os.open(vt_path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            if hide_cursor:
+                os.write(v_fd, b"\033[?25l\033[2J\033[H")
+            else:
+                os.write(v_fd, b"\033[?25h")
+            os.close(v_fd)
+    except Exception:
+        pass
 
 
 def set_usb_awake(awake):
@@ -79,61 +105,44 @@ def open_input_devices():
     for path in sorted(glob.glob("/dev/input/event*")):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-            try:
-                fcntl.ioctl(fd, EVIOCGRAB, 1)
-            except Exception:
-                pass
             fds.append(fd)
         except Exception:
             pass
     return fds
 
 
-def restore_console(signum=None, frame=None):
-    global tty_fd, orig_termios, input_fds, fb_fd, fb_total_bytes
+def cleanup(signum=None, frame=None):
+    global input_fds, fb_fd, fb_total_bytes
 
-    # 1. Wipe /dev/fb0 black immediately so stale splash pixels don't linger
-    if fb_fd is not None:
-        try:
-            if fb_total_bytes > 0:
-                os.pwrite(fb_fd, b"\x00" * fb_total_bytes, 0)
-            os.close(fb_fd)
-        except Exception:
-            pass
-        fb_fd = None
+    x_running = xorg_is_active()
 
-    # 2. Release exclusive keyboard grabs
     for fd in input_fds:
-        try:
-            fcntl.ioctl(fd, EVIOCGRAB, 0)
-        except Exception:
-            pass
         try:
             os.close(fd)
         except Exception:
             pass
     input_fds = []
 
-    # 3. Restore USB power control settings
+    if fb_fd is not None:
+        try:
+            if not x_running and fb_total_bytes > 0:
+                os.pwrite(fb_fd, b"\x00" * fb_total_bytes, 0)
+            os.close(fb_fd)
+        except Exception:
+            pass
+        fb_fd = None
+
     set_usb_awake(False)
 
-    # 4. Restore tty1 to text mode and force immediate console redraw
-    if tty_fd is not None:
+    # Restore cursor on tty2 and switch back to tty1 only if Xorg hasn't taken over
+    if not x_running:
         try:
-            fcntl.ioctl(tty_fd, KDSETMODE, KD_TEXT)
+            v2_fd = os.open(f"/dev/tty{SPLASH_VT}", os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            os.write(v2_fd, b"\033[?25h")
+            os.close(v2_fd)
         except Exception:
             pass
-        if orig_termios is not None:
-            try:
-                termios.tcsetattr(tty_fd, termios.TCSANOW, orig_termios)
-            except Exception:
-                pass
-        try:
-            os.write(tty_fd, b"\033[?25h\033[2J\033[H\n")
-            os.close(tty_fd)
-        except Exception:
-            pass
-        tty_fd = None
+        switch_vt(DEFAULT_VT, hide_cursor=False)
 
     os._exit(0)
 
@@ -179,13 +188,13 @@ def check_key_event(fd):
 
 
 def main():
-    global tty_fd, orig_termios, input_fds, fb_fd, fb_total_bytes
+    global input_fds, fb_fd, fb_total_bytes
 
-    if not os.path.isfile(SPLASH_IMG):
+    if not os.path.isfile(SPLASH_IMG) or xorg_is_active():
         return
 
-    signal.signal(signal.SIGTERM, restore_console)
-    signal.signal(signal.SIGINT, restore_console)
+    signal.signal(signal.SIGTERM, cleanup)
+    signal.signal(signal.SIGINT, cleanup)
 
     if not wait_for_framebuffer(10.0):
         return
@@ -202,21 +211,13 @@ def main():
     fb_total_bytes = height * stride
 
     try:
-        # 1. Keep USB HID keyboards awake so the very first keypress isn't lost to wake-up
         set_usb_awake(True)
 
-        # 2. Switch tty1 to KD_GRAPHICS
-        tty_fd = os.open(TTY_DEV, os.O_RDWR | os.O_NOCTTY)
-        orig_termios = termios.tcgetattr(tty_fd)
-        tty.setraw(tty_fd)
-        termios.tcflush(tty_fd, termios.TCIFLUSH)
-        fcntl.ioctl(tty_fd, KDSETMODE, KD_GRAPHICS)
+        # Switch active VT to tty2 so procd/login.sh output on tty1 cannot bleed over splash
+        switch_vt(SPLASH_VT, hide_cursor=True)
 
-        # 3. Grab /dev/input/event* exclusively so login.sh never steals a keypress
         input_fds = open_input_devices()
-        watch_fds = list(input_fds) + [tty_fd]
 
-        # 4. Write the splash image
         fb_fd = os.open(FB_DEV, os.O_WRONLY)
         with open(SPLASH_IMG, "rb") as src:
             if stride == img_row_bytes:
@@ -228,14 +229,15 @@ def main():
                         break
                     os.pwrite(fb_fd, row, y * stride)
 
-        # 5. Draw empty progress bar track immediately
         draw_bar(fb_fd, width, stride, bpp, 0)
 
-        # 6. Animate progress bar over 60s while listening for a single keypress
         start_time = time.monotonic()
         last_filled = -1
 
         while True:
+            if xorg_is_active():
+                break
+
             elapsed = time.monotonic() - start_time
             if elapsed >= TIMEOUT_SEC:
                 draw_bar(fb_fd, width, stride, bpp, BAR_WIDTH)
@@ -248,26 +250,16 @@ def main():
 
             remaining = TIMEOUT_SEC - elapsed
             wait_time = min(0.05, max(0.0, remaining))
-            rlist, _, _ = select.select(watch_fds, [], [], wait_time)
+            rlist, _, _ = select.select(input_fds, [], [], wait_time)
 
-            dismissed = False
-            for fd in rlist:
-                if fd == tty_fd:
-                    os.read(tty_fd, 1)
-                    dismissed = True
-                    break
-                elif check_key_event(fd):
-                    dismissed = True
-                    break
-
-            if dismissed:
+            if any(check_key_event(fd) for fd in rlist):
                 break
 
     except Exception as e:
         with open("/tmp/bootsplash.err", "w") as err_f:
             err_f.write(f"{type(e).__name__}: {e}\n")
     finally:
-        restore_console()
+        cleanup()
 
 
 if __name__ == "__main__":
