@@ -4,10 +4,64 @@ START=11
 STOP=99
 USE_PROCD=1
 
-start_service() {
-    [ -f /etc/splash.raw ] || return 0
+has_splash_image() {
+	local custom_img="$1"
+	[ -n "$custom_img" ] && [ -f "$custom_img" ] && return 0
 
-    procd_open_instance
-    procd_set_param command /usr/bin/python3 /usr/bin/bootsplash.py
-    procd_close_instance
+	for f in /etc/splash.png /etc/splash.jpg /etc/splash.jpeg /etc/splash.webp /etc/splash.raw; do
+		[ -f "$f" ] && return 0
+	done
+	return 1
+}
+
+start_service() {
+	local enabled image scale_mode chroot_dir keep_usb_awake
+	local target_width target_height fb_wait_timeout duration splash_vt default_vt
+	local bar_enabled bar_width bar_height bar_y bar_bg bar_fg
+
+	config_load bootsplash
+
+	config_get_bool enabled main enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get image main image ""
+	has_splash_image "$image" || return 0
+
+	config_get scale_mode main scale_mode "stretch"
+	config_get chroot_dir main chroot_dir "/chroot"
+	config_get_bool keep_usb_awake main keep_usb_awake 1
+	config_get target_width main target_width "1920"
+	config_get target_height main target_height "1080"
+	config_get fb_wait_timeout main fb_wait_timeout "10"
+	config_get duration main duration "60"
+	config_get splash_vt main splash_vt "2"
+	config_get default_vt main default_vt "1"
+
+	config_get_bool bar_enabled bar enabled 1
+	config_get bar_width bar width "800"
+	config_get bar_height bar height "10"
+	config_get bar_y bar y "980"
+	config_get bar_bg bar bg_color "#333333"
+	config_get bar_fg bar fg_color "#FF9900"
+
+	procd_open_instance
+	procd_set_param command /usr/bin/python3 /usr/bin/bootsplash.py
+	procd_set_param env \
+		SPLASH_IMAGE="$image" \
+		SPLASH_SCALE_MODE="$scale_mode" \
+		SPLASH_CHROOT_DIR="$chroot_dir" \
+		SPLASH_KEEP_USB_AWAKE="$keep_usb_awake" \
+		SPLASH_TARGET_WIDTH="$target_width" \
+		SPLASH_TARGET_HEIGHT="$target_height" \
+		SPLASH_FB_WAIT="$fb_wait_timeout" \
+		SPLASH_DURATION="$duration" \
+		SPLASH_VT="$splash_vt" \
+		SPLASH_DEFAULT_VT="$default_vt" \
+		SPLASH_BAR_ENABLED="$bar_enabled" \
+		SPLASH_BAR_WIDTH="$bar_width" \
+		SPLASH_BAR_HEIGHT="$bar_height" \
+		SPLASH_BAR_Y="$bar_y" \
+		SPLASH_BAR_BG="$bar_bg" \
+		SPLASH_BAR_FG="$bar_fg"
+	procd_close_instance
 }

@@ -1,8 +1,9 @@
 # OpenWrt Boot Splash
 
-`bootsplash` is a small OpenWrt package that displays a raw image and a timed
-progress bar on the Linux framebuffer during startup. It is implemented in
-Python and managed as a `procd` service.
+`bootsplash` is a Python framebuffer splash service for OpenWrt. It loads a
+background image, optionally draws a progress bar, and exits when a key is
+pressed or its configured duration expires. The service is managed by
+`procd`.
 
 ## Build and install
 
@@ -16,44 +17,47 @@ make package/bootsplash/compile V=s
 ```
 
 Install the resulting IPK on the target with `opkg install`. The package
-depends on `python3-light`.
+depends on `python3-pillow`, installs `/usr/bin/bootsplash.py`,
+`/etc/init.d/bootsplash`, and `/etc/config/bootsplash`, and enables the service
+after installation.
 
-## Configure the splash image
+## Image and configuration
 
-The service starts only when `/etc/splash.raw` exists. Supply that file on the
-target; the package does not include or install a background image. It must be
-a raw framebuffer image matching the target's resolution, pixel format, and
-row layout. The progress bar is written as four-byte BGRA pixels, so a
-compatible 32-bit framebuffer is required.
+The default image is `/etc/splash.png`. Supported image formats are PNG, JPEG,
+and WebP; a raw 32-bit BGRA image (`.raw`) is also supported. Pillow converts
+images to BGRA and resizes non-raw images to the detected framebuffer
+resolution. Raw images are read as-is and must already match that resolution
+and its 32-bit pixel layout. Place an image on the target; the package does
+not include one. The `image` setting can point to a different image path.
 
-The package installs `/usr/bin/bootsplash.py` and the init script
-`/etc/init.d/bootsplash`. The source tree also contains an empty
-`files/bootsplash.config`, but the package does not install it. There are no
-runtime configuration options; the image path, target size, bar dimensions,
-and animation duration are constants in the Python script.
+Edit `/etc/config/bootsplash` to configure the service. The installed default
+file contains these UCI sections:
 
-## Runtime behavior
+- `bootsplash.main`: `enabled`, `image`, `chroot_dir`, `keep_usb_awake`,
+  `target_width`, `target_height`, `fb_wait_timeout`, `duration`, `splash_vt`,
+  and `default_vt`.
+- `bootsplash.bar`: `enabled`, `width`, `height`, `y`, `bg_color`, and
+  `fg_color` (colors use `#RRGGBB`).
 
-At startup, the service checks for `/etc/splash.raw` and skips the splash if an
-Xorg lock/socket is detected. It waits up to ten seconds for `/dev/fb0` and
-`/sys/class/graphics/fb0/virtual_size`, preferring a `1920,1080` framebuffer.
-It switches to `tty2`, hides its cursor, temporarily sets USB devices to stay
-awake, copies the image to the framebuffer, and draws a centered 800-by-10
-pixel progress bar at vertical position 980. The bar fills over 60 seconds.
-Pressing any key detected through `/dev/input/event*` ends the animation.
+The defaults use a 1920×1080 target, wait up to 10 seconds for the framebuffer,
+show a centered 800×10 pixel bar at y=980 for up to 60 seconds, and use VT 2
+for the splash before returning to VT 1. Set `target_width` or `target_height`
+to `0` to accept the framebuffer size without waiting for a particular
+resolution. Restart the service after changing its configuration.
 
-On exit, the service clears the framebuffer, restores USB power settings, and
-switches back to `tty1` unless Xorg has started. Errors caught during drawing
-or input handling are written to `/tmp/bootsplash.err`.
+## Runtime behavior and requirements
 
-## Requirements and limitations
+The service starts only when a configured or recognized image exists. It skips
+the splash while an active X server is detected from an X lock file or while a
+Wayland socket is present, checking both the host and the configured chroot
+locations. It requires `/dev/fb0`, framebuffer sysfs information, a compatible
+32-bit framebuffer, and usable virtual terminals. Any key press detected on
+`/dev/input/event*` dismisses the splash. USB devices are kept awake while it
+runs by default; their prior power settings are restored on exit. Set
+`keep_usb_awake` to `0` to disable this behavior.
 
-- An OpenWrt target with `/dev/fb0` and framebuffer sysfs information.
-- A compatible 32-bit framebuffer; the progress bar uses fixed BGRA pixels.
-- `/dev/tty1`, `/dev/tty2`, and input event devices for VT and key handling.
-- A correctly formatted raw background image installed at `/etc/splash.raw`.
-- The fixed bar position and 1920x1080 preferred size may need adjustment for
-  other display resolutions.
-
-This is a basic framebuffer animation, not a Plymouth theme. Display behavior
-depends on the target's framebuffer driver and boot configuration.
+On exit, the service clears the framebuffer and returns to the configured
+default VT unless a display server has started. Errors are written to
+`/tmp/bootsplash.err`. Framebuffer and boot behavior depend on the target's
+kernel driver and boot configuration; the progress bar position may need
+adjustment for resolutions other than 1920×1080.
